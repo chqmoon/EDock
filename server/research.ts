@@ -1,6 +1,6 @@
 import type { AiResearchSource, ImageArchResult } from '../shared/types';
 import { MIRROR_OPTIONS } from './mirrors';
-import { outboundFetch } from './outbound';
+import { isPublicRegistryHost, outboundFetch } from './outbound';
 
 export interface DeploymentResearch {
   query: string;
@@ -187,6 +187,8 @@ async function registryAuth(authHeader: string, repository: string): Promise<str
     const realm = /realm="([^"]+)"/i.exec(authHeader)?.[1];
     if (!realm) return null;
     const url = new URL(realm);
+    // 只接受公网 HTTPS token 地址，防止远端 WWW-Authenticate 把请求引到内网。
+    if (url.protocol !== 'https:' || !isPublicRegistryHost(url.hostname)) return null;
     // service/scope 必须原样带上：缺 service 时部分加速器签发的 token 无效，manifest 重试仍 401。
     const service = /service="([^"]+)"/i.exec(authHeader)?.[1];
     if (service) url.searchParams.set('service', service);
@@ -475,6 +477,8 @@ export async function inspectImageArchitectures(image: string, mirror?: string):
   const reference = tag ?? 'latest';
   const firstSegment = repository.split('/')[0] ?? '';
   const isDockerHub = !firstSegment.includes('.') && !firstSegment.includes(':') && firstSegment !== 'localhost';
+  // 带域名的仓库只直连公网 HTTPS registry；IP/本机/内网域名一律不探测，避免镜像名触发 SSRF。
+  if (!isDockerHub && !isPublicRegistryHost(firstSegment)) return empty;
   // 候选端点：Docker Hub 镜像优先用户加速器再逐个兜底；带域名的仓库（ghcr.io/quay.io 等）直连其 registry。
   const endpoints: string[] = isDockerHub
     ? [...new Set([mirrorEndpoint(mirror), ...MIRROR_OPTIONS.map((item) => item.endpoint)].filter((item): item is string => Boolean(item)))]

@@ -19,6 +19,18 @@ const agents = new Map<string, ProxyAgent>();
 
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
 
+/**
+ * 公网 registry 域名校验（不含端口、不含路径）：拒绝 IP、localhost、.local/.internal
+ * 与无点号主机名，供镜像架构探测、registry token realm 与版本标签查询共用，
+ * 防止用户输入的镜像名或远端 WWW-Authenticate.realm 触发内网 SSRF。
+ */
+export function isPublicRegistryHost(host: string): boolean {
+  const value = host.toLowerCase().replace(/:\d+$/, '');
+  if (!value || value === 'localhost' || value.endsWith('.local') || value.endsWith('.internal')) return false;
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(value) || value.includes(':')) return false;
+  return /^[a-z0-9][a-z0-9.-]*\.[a-z]{2,}$/i.test(value);
+}
+
 /** 本机与常见内网地址直连，避免把本地 AI / 探针 / 管理口流量送进代理。 */
 export function shouldBypassProxy(url: string): boolean {
   let host: string;

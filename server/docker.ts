@@ -2271,6 +2271,14 @@ export interface DiagnosisContainer {
   logs: string;
 }
 
+/** AI 诊断外发前脱敏常见凭据，避免容器日志里的密钥流入第三方 AI 接口。 */
+export function redactLogSecrets(logs: string): string {
+  return logs
+    .replace(/((?:PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY|ACCESS_?KEY|AUTH|JWT|COOKIE)\s*[:=]\s*)(["']?)[^\s"',;]+/gi, '$1$2[REDACTED]')
+    .replace(/(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi, '$1[REDACTED]')
+    .replace(/(Basic\s+)[A-Za-z0-9+/=]{8,}/gi, '$1[REDACTED]');
+}
+
 /** AI 诊断的数据采集：容器状态、重启次数、退出码与最近日志。只读，不改任何容器。 */
 export async function collectDiagnostics(app: AppTemplate): Promise<{ containers: DiagnosisContainer[] }> {
   const targets = await getAppContainers(app, true);
@@ -2288,7 +2296,7 @@ export async function collectDiagnostics(app: AppTemplate): Promise<{ containers
     let logs = '';
     try {
       const buffer = (await docker.getContainer(item.Id).logs({ stdout: true, stderr: true, tail: 120 })) as Buffer;
-      logs = buffer.toString('utf8').replace(/\u0000/g, '').slice(-8000);
+      logs = redactLogSecrets(buffer.toString('utf8').replace(/\u0000/g, '')).slice(-8000);
     } catch (error) {
       logs = `（无法读取日志：${error instanceof Error ? error.message : String(error)}）`;
     }
@@ -2344,7 +2352,11 @@ function composeServiceLines(
   }
   if (hostPaths.length || dockerSocket) {
     lines.push('    volumes:');
-    hostPaths.forEach((hostPath, index) => lines.push(`      - ${hostPath}:${volumes[index].mount}:${volumes[index].mode ?? 'rw'}`));
+    hostPaths.forEach((hostPath, index) => {
+      const binding = `${hostPath}:${volumes[index].mount}:${volumes[index].mode ?? 'rw'}`;
+      // 常规路径保持原样输出；含引号/空白/控制字符等可能破坏 YAML 的值才加引号。
+      lines.push(`      - ${/^[A-Za-z0-9._/:-]+$/.test(binding) ? binding : JSON.stringify(binding)}`);
+    });
     if (dockerSocket) lines.push('      - /var/run/docker.sock:/var/run/docker.sock:rw');
   }
   const envEntries = Object.entries(env);
@@ -2352,7 +2364,9 @@ function composeServiceLines(
     lines.push('    environment:');
     envEntries.forEach(([key, value]) => {
       const resolved = /^\{(?:RANDOM_PASSWORD|SECRET:[A-Za-z0-9_-]+)\}$/.test(value) ? value : resolveEnvValue(value, secretStore);
-      lines.push(`      ${key}: "${resolved.replace(/"/g, '\\"')}"`);
+      // YAML 双引号标量必须同时转义反斜杠与引号，否则 "\\" 会被解析为换行逃逸并注入指令。
+      const escaped = resolved.replace(/[\u0000-\u001f\u007f]/g, '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+      lines.push(`      ${key}: "${escaped}"`);
     });
   }
   if (entrypoint) lines.push(`    entrypoint: ${JSON.stringify(parseTrustedCommand(entrypoint))}`);
@@ -2366,7 +2380,7 @@ function composeServiceLines(
   }
   if (devices?.length) {
     lines.push('    devices:');
-    devices.forEach((device) => lines.push(`      - ${device}`));
+    devices.forEach((device) => lines.push(`      - ${/^[A-Za-z0-9._/:-]+$/.test(device) ? device : JSON.stringify(device)}`));
   }
   if (privileged) {
     // privileged 与 security_opt/cap_drop 在 Docker 层互斥，Compose 中不能同时声明。

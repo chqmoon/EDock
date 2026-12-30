@@ -57,6 +57,10 @@ export function validateDataRoot(input: string): string {
 export function resolveVolumePath(app: AppTemplate, volume: VolumeMapping, override?: string): string {
   const requested = (override ?? volume.path).trim();
   if (!requested) throw new AppError('数据目录不能为空', 400, 'INVALID_VOLUME');
+  // 宿主路径会被拼进生成的 Compose 文本；控制字符（尤其换行）可注入额外 YAML 指令。
+  if (/[\u0000-\u001f\u007f]/.test(requested)) {
+    throw new AppError(`目录 ${requested} 不合法`, 400, 'INVALID_VOLUME');
+  }
   if (isAbsoluteHostPath(requested)) {
     if (hasTraversal(requested) || isDangerousHostPath(requested)) {
       throw new AppError(`目录 ${requested} 不合法`, 400, 'INVALID_VOLUME');

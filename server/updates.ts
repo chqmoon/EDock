@@ -1,5 +1,5 @@
 import { AppError } from './errors';
-import { outboundFetch } from './outbound';
+import { isPublicRegistryHost, outboundFetch } from './outbound';
 import { applyImageTag, splitImageTag } from '../shared/image';
 import type { AppTemplate, ImageTagListResult } from '../shared/types';
 
@@ -161,7 +161,7 @@ export async function listImageTags(app: AppTemplate): Promise<ImageTagListResul
     source: registry === 'docker.io' ? 'docker-hub' : 'registry',
     checkedAt: new Date().toISOString(),
   };
-  if (!repo || !publicRegistryHost(registry)) {
+  if (!repo || !isPublicRegistryHost(registry)) {
     return { ...base, source: 'fallback', error: '该镜像仓库不支持安全的在线标签查询，请手动输入版本' };
   }
 
@@ -201,13 +201,6 @@ export async function listImageTags(app: AppTemplate): Promise<ImageTagListResul
   }
 }
 
-function publicRegistryHost(registry: string): boolean {
-  const host = registry.toLowerCase().replace(/:\d+$/, '');
-  if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) return false;
-  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) || host.includes(':')) return false;
-  return /^[a-z0-9][a-z0-9.-]*\.[a-z]{2,}$/i.test(host);
-}
-
 async function fetchRegistryResponse(url: string, headers: Record<string, string> = {}): Promise<Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8_000);
@@ -220,7 +213,7 @@ async function fetchRegistryResponse(url: string, headers: Record<string, string
 
 /** 匿名 Registry v2 查询，支持 Docker/GHCR 常见的 Bearer token 挑战；不保存任何凭据。 */
 async function fetchRegistryTags(registry: string, repo: string): Promise<string[]> {
-  if (!publicRegistryHost(registry)) throw new Error('私有或本机仓库请手动输入版本');
+  if (!isPublicRegistryHost(registry)) throw new Error('私有或本机仓库请手动输入版本');
   const endpoint = `https://${registry}/v2/${repo}/tags/list?n=100`;
   let response = await fetchRegistryResponse(endpoint);
   if (response.status === 401) {
@@ -229,7 +222,7 @@ async function fetchRegistryTags(registry: string, repo: string): Promise<string
     const parameters = Object.fromEntries([...challenge.matchAll(/([a-z]+)="([^"]*)"/gi)].map((match) => [match[1]!.toLowerCase(), match[2]!]));
     if (!parameters.realm) throw new Error('仓库认证挑战缺少 token 地址');
     const tokenUrl = new URL(parameters.realm);
-    if (tokenUrl.protocol !== 'https:' || !publicRegistryHost(tokenUrl.hostname)) throw new Error('仓库 token 地址不受信任');
+    if (tokenUrl.protocol !== 'https:' || !isPublicRegistryHost(tokenUrl.hostname)) throw new Error('仓库 token 地址不受信任');
     tokenUrl.searchParams.set('scope', `repository:${repo}:pull`);
     if (parameters.service) tokenUrl.searchParams.set('service', parameters.service);
     const tokenResponse = await fetchRegistryResponse(tokenUrl.toString());

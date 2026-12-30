@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { Readable } from 'node:stream';
 import tar from 'tar-stream';
 import { splitImageTag } from '../shared/image';
-import { outboundFetch } from './outbound';
+import { isPublicRegistryHost, outboundFetch } from './outbound';
 
 /**
  * 应用内代理拉镜像：EDock 自己用 outboundFetch（走用户设置的代理）从 registry 取
@@ -55,8 +55,9 @@ function parseRef(image: string): { repository: string; tag: string } {
   return { repository, tag: tag || 'latest' };
 }
 
-function endpointFor(host: string): string {
+function endpointFor(host: string): string | null {
   if (!host || host === 'docker.io' || host === 'registry-1.docker.io') return 'https://registry-1.docker.io/v2/';
+  if (!isPublicRegistryHost(host)) return null;
   return `https://${host}/v2/`;
 }
 
@@ -71,10 +72,16 @@ function parseAuthHeader(header: string | null): { realm: string; service?: stri
   };
 }
 
-/** 匿名 token：用 registry 返回的 realm + service + scope 原样换取 pull 权限。 */
-async function fetchToken(auth: NonNullable<ReturnType<typeof parseAuthHeader>>): Promise<string | null> {
+/** 匿名 token：只接受公网 HTTPS realm，或显式测试端点同源的 realm（防 WWW-Authenticate SSRF）。 */
+async function fetchToken(
+  auth: NonNullable<ReturnType<typeof parseAuthHeader>>,
+  allowedOrigin?: string,
+): Promise<string | null> {
   try {
     const url = new URL(auth.realm);
+    const trusted = url.protocol === 'https:' && isPublicRegistryHost(url.hostname);
+    const sameOrigin = Boolean(allowedOrigin) && url.origin === allowedOrigin;
+    if (!trusted && !sameOrigin) return null;
     if (auth.service) url.searchParams.set('service', auth.service);
     if (auth.scope) url.searchParams.set('scope', auth.scope);
     const response = await outboundFetch(url.toString(), {
@@ -146,12 +153,15 @@ export async function pullImageViaProxy(
   const firstSlash = imageRef.indexOf('/');
   const host = firstSlash > 0 && /[.:]/.test(imageRef.slice(0, firstSlash)) ? imageRef.slice(0, firstSlash) : '';
   const endpoint = endpointOverride ?? endpointFor(host);
+  if (!endpoint) throw new Error('读取 manifest 失败：仅支持公网 registry 经代理拉取');
   progress?.(`经代理拉取 ${imageRef}（registry: ${endpoint}）`);
 
+  // 仅显式注入的测试端点允许同源 HTTP realm；正式链路一律要求公网 HTTPS。
+  const allowedOrigin = endpointOverride ? new URL(endpoint).origin : undefined;
   let token: string | undefined;
   let first = await fetchJson(`${endpoint}${repository}/manifests/${tag}`, undefined);
   if (first.status === 401 && first.auth) {
-    token = (await fetchToken(first.auth)) ?? undefined;
+    token = (await fetchToken(first.auth, allowedOrigin)) ?? undefined;
     if (token) first = await fetchJson(`${endpoint}${repository}/manifests/${tag}`, token);
   }
   if (!first.data) {

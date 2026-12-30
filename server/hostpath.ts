@@ -53,6 +53,7 @@ export function isPathInside(candidate: string, root: string): boolean {
 
 const BLOCKED_UNIX = [
   '/etc', '/usr', '/bin', '/sbin', '/var', '/proc', '/sys', '/dev', '/boot', '/root',
+  '/home', '/run', '/lib', '/lib64', '/snap',
   '/Windows', '/Program Files', '/Program Files (x86)',
 ];
 

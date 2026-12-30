@@ -9,7 +9,7 @@ import { config } from './config';
 const MAX_COMPOSE_BYTES = 64 * 1024;
 const allowedServiceFields = new Set([
   'image', 'container_name', 'restart', 'ports', 'volumes', 'environment',
-  'networks', 'depends_on', 'command', 'entrypoint', 'security_opt', 'cap_drop', 'cap_add',
+  'networks', 'depends_on', 'command', 'entrypoint', 'security_opt', 'cap_drop', 'cap_add', 'privileged',
 ]);
 
 function reject(message: string): never {
@@ -226,10 +226,19 @@ function validateService(
 
   if (!source.script && service.entrypoint !== undefined) reject(`${key} 不允许自定义 entrypoint`);
 
-  if (!sameMembers(stringArray(service.security_opt, `${key}.security_opt`), ['no-new-privileges:true'])) reject(`${key} 必须启用 no-new-privileges`);
-  if (!sameMembers(stringArray(service.cap_drop, `${key}.cap_drop`), ['ALL'])) reject(`${key} 必须丢弃全部 capabilities`);
-  const requestedCaps = service.cap_add === undefined ? [] : stringArray(service.cap_add, `${key}.cap_add`);
-  if (!sameMembers(requestedCaps, source.caps ?? [])) reject(`${key} 不能增删 capabilities`);
+  // privileged 与 CapDrop/CapAdd/no-new-privileges 在 Docker 层互斥，生成端与校验端必须一致。
+  if (app.privileged === true) {
+    if (service.privileged !== true) reject(`${key} 必须保持 privileged: true`);
+    if (service.security_opt !== undefined || service.cap_drop !== undefined || service.cap_add !== undefined) {
+      reject(`${key} privileged 模式下不能声明 security_opt/cap_drop/cap_add`);
+    }
+  } else {
+    if (service.privileged !== undefined) reject(`${key} 包含不允许的字段 privileged`);
+    if (!sameMembers(stringArray(service.security_opt, `${key}.security_opt`), ['no-new-privileges:true'])) reject(`${key} 必须启用 no-new-privileges`);
+    if (!sameMembers(stringArray(service.cap_drop, `${key}.cap_drop`), ['ALL'])) reject(`${key} 必须丢弃全部 capabilities`);
+    const requestedCaps = service.cap_add === undefined ? [] : stringArray(service.cap_add, `${key}.cap_add`);
+    if (!sameMembers(requestedCaps, source.caps ?? [])) reject(`${key} 不能增删 capabilities`);
+  }
 }
 
 /** 把不可信 YAML 转换为受限安装参数；原始 YAML 永远不会传给 Docker 或 Compose CLI。 */

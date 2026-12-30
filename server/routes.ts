@@ -27,11 +27,10 @@ import {
 } from './docker';
 import { checkAppUpdate, assertUpdateCheck, listImageTags } from './updates';
 import { AppError, NotFoundError } from './errors';
-import { allowedRoots, getDataRoot, validateDataRoot } from './paths';
-import { hasTraversal, isAbsoluteHostPath, isDangerousHostPath, isPathInside, normalizeHostPath } from './hostpath';
+import { allowedRoots, getDataRoot } from './paths';
 import { appendLog, createJob, deleteJob, getJob, getRunningJobForApp, listJobs, setStep } from './jobs';
 import { testAllMirrors } from './mirrors';
-import { exportData, getAppSecret, getAppSecretStore, getCustomApps, getSettings, importData, normalizeProxyUrl, publicSettings, saveCustomApp, updateSettings } from './store';
+import { exportData, getAppSecret, getAppSecretStore, getCustomApps, getSettings, importData, normalizeProxyUrl, publicSettings, saveCustomApp, updateSettings, validateSettingsPatch } from './store';
 import { testProxy } from './outbound';
 import { sanitizeTemplate } from './template';
 import { parseComposeInstall } from './compose';
@@ -41,6 +40,12 @@ import { assertValidationGrant, consumeValidationGrant, issueValidationGrant, te
 import { runTemplateRepairLoop } from './validation-loop';
 
 export const apiRouter = express.Router();
+
+// 管理 API 返回设置、任务日志与托管密钥，禁止浏览器/代理缓存。
+apiRouter.use((_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store');
+  next();
+});
 
 const loginSchema = z.object({ password: z.string().min(1) });
 const settingsSchema = z.object({
@@ -58,7 +63,7 @@ const settingsSchema = z.object({
 const installSchema = z.object({
   port: z.number().int().min(1).max(65535).optional(),
   ports: z.record(z.string(), z.number().int().min(1).max(65535)).optional(),
-  volumes: z.record(z.string(), z.string().max(500)).optional(),
+  volumes: z.record(z.string(), z.string().max(500).regex(/^[^\u0000-\u001f\u007f]*$/, '目录不能包含控制字符')).optional(),
   compose: z.string().trim().min(1).max(65535).optional(),
   imageTag: z.string().trim().max(128).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$|^sha256:[a-f0-9]{8,64}$/).optional(),
   conflictStrategy: z.enum(['coexist']).optional(),
@@ -84,7 +89,9 @@ let runtimeValidationActive = false;
 
 function requestHost(req: express.Request): string | undefined {
   const host = config.publicHost || req.hostname;
-  return host && host !== '0.0.0.0' ? host : undefined;
+  if (!host || host === '0.0.0.0') return undefined;
+  // Host 头由客户端提供，只接受合法域名/IP，避免把 openUrl 拼成外部可控地址。
+  return /^[a-z0-9.-]+$|^\[?[0-9a-f:]+\]?$/i.test(host) ? host : undefined;
 }
 
 function findApp(id: string): AppTemplate {
@@ -106,15 +113,10 @@ function localDockerPlatform(): string {
 }
 
 apiRouter.get('/meta', (req, res) => {
+  // 未认证入口只暴露版本与登录态；宿主路径、白名单等敏感配置统一留在需登录的 /settings。
   res.json({
     authenticated: isAuthenticated(req),
     version: config.version,
-    dataRoot: getDataRoot(),
-    dataRootDefault: config.hostDataRoot,
-    containerDataRoot: config.containerDataRoot,
-    dockerSocket: config.dockerSocket,
-    allowedHostPaths: allowedRoots(),
-    publicHost: config.publicHost,
     platform: localDockerPlatform(),
   });
 });
@@ -124,7 +126,7 @@ apiRouter.post('/auth/login', (req, res, next) => {
     checkRateLimit(req.ip ?? 'unknown');
     const input = loginSchema.parse(req.body);
     if (!passwordMatches(input.password)) throw new AppError('密码不正确', 401, 'BAD_PASSWORD');
-    createSession(res);
+    createSession(res, req.secure);
     res.json({ ok: true });
   } catch (error) {
     next(error);
@@ -242,38 +244,7 @@ apiRouter.post('/image/architecture', async (req, res, next) => {
 apiRouter.patch('/settings', (req, res, next) => {
   try {
     const input = settingsSchema.parse(req.body);
-    const current = getSettings();
-    let customMirror = input.customMirror ?? current.customMirror;
-    const mirror = input.mirror ?? current.mirror;
-    if (mirror === 'custom' && !/^[a-z0-9.-]+(?::\d+)?$/i.test(customMirror.trim())) {
-      throw new AppError('自定义加速器只能填写域名或 IP:端口', 400, 'INVALID_MIRROR');
-    }
-    if (mirror !== 'custom') customMirror = '';
-    const proxyUrl = input.proxyUrl === undefined ? current.proxyUrl : normalizeProxyUrl(input.proxyUrl);
-    if (proxyUrl === null) throw new AppError('代理地址无效：需为 http(s)://host:port（可含账号密码）', 400, 'INVALID_PROXY_URL');
-    const aiPatch = { ...current.ai };
-    if (input.ai?.baseUrl !== undefined) {
-      const baseUrl = input.ai.baseUrl.trim();
-      if (baseUrl && !/^https?:\/\/[^\s]+$/i.test(baseUrl)) throw new AppError('AI 接口地址必须是 http(s) URL', 400, 'INVALID_AI_URL');
-      aiPatch.baseUrl = baseUrl;
-    }
-    if (input.ai?.apiKey !== undefined) aiPatch.apiKey = input.ai.apiKey.trim();
-    if (input.ai?.model !== undefined) aiPatch.model = input.ai.model.trim();
-
-    const dataRoot = input.dataRoot !== undefined ? validateDataRoot(input.dataRoot) : current.dataRoot;
-    const extraRoots = new Set<string>();
-    const requestedRoots = input.allowedHostPaths === undefined ? current.allowedHostPaths : input.allowedHostPaths;
-    for (const raw of requestedRoots) {
-      if (!isAbsoluteHostPath(raw) || hasTraversal(raw) || isDangerousHostPath(raw)) {
-        throw new AppError(`路径 ${raw} 不能作为允许目录`, 400, 'INVALID_ALLOWED_PATH');
-      }
-      extraRoots.add(normalizeHostPath(raw));
-    }
-    if (![...config.allowedHostPaths, ...extraRoots].some((root) => isPathInside(dataRoot, root))) {
-      extraRoots.add(dataRoot);
-    }
-
-    updateSettings({ mirror, customMirror, dataRoot, allowedHostPaths: [...extraRoots], proxyUrl, ai: aiPatch });
+    updateSettings(validateSettingsPatch(input));
     res.json({ settings: publicSettings() });
   } catch (error) {
     next(error);
@@ -446,13 +417,7 @@ async function performTemplateValidation(
     checkedAt: new Date().toISOString(),
     canSave,
     ...(grant ? { token: grant.token } : {}),
-    staticChecks: [
-      '模板 Schema 与危险镜像规则通过',
-      '端口、挂载、capabilities 与探针边界通过',
-      finalTemplate.dockerSocket
-        ? 'Docker socket 已按官方 Compose 证据放行（仅挂载 socket，容器 CapDrop ALL）；任意命令与宿主系统目录未开放'
-        : 'Docker socket、任意命令和宿主系统目录未开放',
-    ],
+    staticChecks: validationStaticChecks(finalTemplate),
     ai: finalAi,
     runtime,
     ...(repairs?.length ? { repairs } : {}),
@@ -482,11 +447,35 @@ export function resolveBuiltinIdConflict(template: AppTemplate): { template: App
   return { template: { ...template, id }, adjusted: { from: template.id, to: id } };
 }
 
+/** 高危能力边界：privileged 已等同宿主级权限，不允许再叠加 Docker socket 管理面。 */
+export function assertHighPrivilegeBoundary(template: AppTemplate): void {
+  if (template.privileged === true && template.dockerSocket === true) {
+    throw new AppError('privileged 模式已拥有近乎宿主级权限，不能再同时挂载 Docker socket', 422, 'EXCESSIVE_PRIVILEGE');
+  }
+}
+
+/** 安全声明必须与真实运行配置一致：privileged 下 Docker 互斥规则会跳过 CapDrop ALL 与 no-new-privileges。 */
+export function validationStaticChecks(template: AppTemplate): string[] {
+  const elevated: string[] = [];
+  if (template.privileged) elevated.push('privileged（近似宿主级权限，不再叠加 CapDrop ALL 与 no-new-privileges）');
+  if (template.dockerSocket) elevated.push('Docker socket 读写挂载');
+  if (template.networkMode === 'host') elevated.push('host 网络');
+  if (template.devices?.length) elevated.push(`宿主设备透传（${template.devices.join('、')}）`);
+  return [
+    '模板 Schema 与危险镜像规则通过',
+    '端口、挂载、capabilities 与探针边界通过',
+    elevated.length
+      ? `已按部署原文保留的高危能力：${elevated.join('；')}；请仅对可信镜像使用`
+      : 'Docker socket、任意命令、宿主网络/设备透传与宿主系统目录未开放',
+  ];
+}
+
 apiRouter.post('/apps/validate', async (req, res, next) => {
   try {
     const { template } = z.object({ template: z.unknown() }).parse(req.body ?? {});
     // host 只在用户明确提交时进入受控验证；不会在这里改成 bridge，最终仍需真实运行成功与一次性凭证才能入库。
     const sanitized = { ...sanitizeTemplate(template, 'custom', { allowDockerSocket: true, allowHostNetwork: true, allowDevices: true, allowPrivileged: true }), category: '自定义' };
+    assertHighPrivilegeBoundary(sanitized);
     const { template: safe, adjusted } = resolveBuiltinIdConflict(sanitized);
     const job = createJob(`validate-${safe.id}`, `${safe.name} · 入库验证`, [
       { key: 'static', label: '模板安全检查' },
@@ -512,6 +501,7 @@ apiRouter.post('/apps/custom', (req, res, next) => {
   try {
     const { template, validationToken } = templateBodySchema.parse(req.body);
     const sanitized = { ...sanitizeTemplate(template, 'custom', { allowDockerSocket: true, allowHostNetwork: true, allowDevices: true, allowPrivileged: true }), category: '自定义' };
+    assertHighPrivilegeBoundary(sanitized);
     // 入库的模板 ID 已在验证阶段让位（凭证绑定调整后的 ID）；这里再跑一次同一函数保证直连提交也一致。
     const { template: safe } = resolveBuiltinIdConflict(sanitized);
     assertValidationGrant(safe, validationToken);

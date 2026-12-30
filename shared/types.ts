@@ -431,11 +431,12 @@ export interface LoginRequest {
 export interface AuthState {
   authenticated: boolean;
   version: string;
-  dataRoot: string;
-  dataRootDefault: string;
-  containerDataRoot: string;
-  dockerSocket: string;
-  allowedHostPaths: string[];
+  /** 宿主路径仅在登录后由 /settings 下发；未认证 /meta 不含这些字段。 */
+  dataRoot?: string;
+  dataRootDefault?: string;
+  containerDataRoot?: string;
+  dockerSocket?: string;
+  allowedHostPaths?: string[];
   publicHost?: string;
   /** 本机拉取镜像使用的 Docker 平台，如 linux/amd64。 */
   platform?: string;

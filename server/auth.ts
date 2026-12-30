@@ -15,15 +15,19 @@ function parseCookies(header: string | undefined): Record<string, string> {
   for (const part of (header ?? '').split(';')) {
     const index = part.indexOf('=');
     if (index < 0) continue;
-    result[part.slice(0, index).trim()] = decodeURIComponent(part.slice(index + 1).trim());
+    try {
+      result[part.slice(0, index).trim()] = decodeURIComponent(part.slice(index + 1).trim());
+    } catch {
+      // 畸形 Cookie（如 %E0%A4%A）只忽略，不再抛 URIError 触发 500。
+    }
   }
   return result;
 }
 
 function timingSafeEqual(a: string, b: string): boolean {
-  const left = Buffer.from(a);
-  const right = Buffer.from(b);
-  if (left.length !== right.length) return false;
+  // 先做定长摘要，消除密码与签名长度差异带来的时间侧信道。
+  const left = crypto.createHash('sha256').update(a).digest();
+  const right = crypto.createHash('sha256').update(b).digest();
   return crypto.timingSafeEqual(left, right);
 }
 
@@ -31,6 +35,15 @@ const attempts = new Map<string, { count: number; resetAt: number }>();
 
 export function checkRateLimit(key: string): void {
   const now = Date.now();
+  if (attempts.size > 500) {
+    for (const [item, entry] of attempts) if (entry.resetAt < now) attempts.delete(item);
+    if (attempts.size > 500) {
+      for (const item of attempts.keys()) {
+        attempts.delete(item);
+        if (attempts.size <= 250) break;
+      }
+    }
+  }
   const entry = attempts.get(key);
   if (!entry || entry.resetAt < now) {
     attempts.set(key, { count: 1, resetAt: now + 5 * 60 * 1000 });
@@ -44,13 +57,14 @@ export function passwordMatches(input: string): boolean {
   return timingSafeEqual(input, config.password);
 }
 
-export function createSession(res: Response): void {
-  const payload = Buffer.from(String(Date.now() + MAX_AGE_MS)).toString('base64url');
+export function createSession(res: Response, secure = false): void {
+  // 过期时间 + 随机量：避免可预测的纯时间戳签名，同时兼容旧版仅含时间戳的会话。
+  const payload = Buffer.from(`${Date.now() + MAX_AGE_MS}.${crypto.randomBytes(16).toString('base64url')}`).toString('base64url');
   const token = `${payload}.${sign(payload)}`;
   res.cookie(COOKIE_NAME, token, {
     httpOnly: true,
     sameSite: 'lax',
-    secure: false,
+    secure,
     maxAge: MAX_AGE_MS,
     path: '/',
   });
@@ -65,7 +79,7 @@ export function isAuthenticated(req: Request): boolean {
   if (!token || !token.includes('.')) return false;
   const [payload, signature] = token.split('.');
   if (!payload || !signature || !timingSafeEqual(signature, sign(payload))) return false;
-  const expiresAt = Number(Buffer.from(payload, 'base64url').toString('utf8'));
+  const expiresAt = Number(Buffer.from(payload, 'base64url').toString('utf8').split('.')[0]);
   return Number.isFinite(expiresAt) && expiresAt > Date.now();
 }
 

@@ -13,6 +13,8 @@ const mountPath = z.string().trim().min(1).max(160).regex(/^\/[A-Za-z0-9._/-]+$/
   .refine((value) => !value.split('/').includes('..'), '挂载点不能包含 ..');
 
 const capAllowlist = new Set(['CHOWN', 'DAC_OVERRIDE', 'FOWNER', 'SETGID', 'SETUID', 'NET_BIND_SERVICE', 'NET_ADMIN', 'NET_RAW']);
+// env 值会被拼进生成的 Compose 文本；控制字符（尤其换行）可伪造 YAML 指令，清洗阶段一律剥离。
+const ENV_CONTROL_CHARS = /[\u0000-\u001f\u007f]/g;
 const stackOnlyImages: Array<{ pattern: RegExp; message: string }> = [
   {
     pattern: /^(?:[\w.-]+\/)?frappe\/erpnext(?::|$)/i,
@@ -214,7 +216,7 @@ export function sanitizeTemplate(
   for (const [rawKey, rawValue] of Object.entries(parsed.env)) {
     const key = rawKey.trim().toUpperCase();
     if (!/^[A-Z][A-Z0-9_]{0,63}$/.test(key) || Object.keys(env).length >= 24) continue;
-    let value = rawValue.trim();
+    let value = rawValue.trim().replace(ENV_CONTROL_CHARS, '');
     if (/^(PASSWORD|TOKEN|SECRET|KEY|ADMIN)/i.test(key) && !value.startsWith('{')) {
       value = '{RANDOM_PASSWORD}';
     } else if (/^\{[^{}]+\}$/.test(value)) {
@@ -254,7 +256,7 @@ export function sanitizeTemplate(
         for (const [rawKey, rawValue] of Object.entries(raw)) {
           const key = rawKey.trim().toUpperCase();
           if (!/^[A-Z][A-Z0-9_]{0,63}$/.test(key) || Object.keys(result).length >= 24) continue;
-          let value = rawValue.trim();
+          let value = rawValue.trim().replace(ENV_CONTROL_CHARS, '');
           if (/^(PASSWORD|TOKEN|SECRET|KEY|ADMIN)/i.test(key) && !value.startsWith('{')) {
             value = '{RANDOM_PASSWORD}';
           } else if (/^\{[^{}]+\}$/.test(value)) {

@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { config } from './config';
-import { isAbsoluteHostPath, isDangerousHostPath, normalizeHostPath } from './hostpath';
+import { hasTraversal, isAbsoluteHostPath, isDangerousHostPath, isPathInside, normalizeHostPath } from './hostpath';
+import { AppError } from './errors';
 import { sanitizeTemplate } from './template';
 import type { AppResourceRecord, AppTemplate, PublicSettings, Settings } from '../shared/types';
 
@@ -10,6 +11,11 @@ const SECRETS_FILE = path.join(config.dataDir, 'app-secrets.json');
 const SECRET_STORE_FILE = path.join(config.dataDir, 'app-secret-store.json');
 const CUSTOM_APPS_FILE = path.join(config.dataDir, 'custom-apps.json');
 const RESOURCES_FILE = path.join(config.dataDir, 'app-resources.json');
+
+const MIRROR_IDS = new Set(['none', 'docker.m.daocloud.io', 'docker.1ms.run', 'hub.rat.dev', 'custom']);
+const CUSTOM_MIRROR_RE = /^[a-z0-9.-]+(?::\d+)?$/i;
+const AI_BASE_URL_RE = /^https?:\/\/[^\s]+$/i;
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
 
 const defaultSettings: Settings = {
   mirror: 'docker.m.daocloud.io',
@@ -20,6 +26,16 @@ const defaultSettings: Settings = {
   ai: { baseUrl: '', apiKey: '', model: '' },
   updatedAt: new Date(0).toISOString(),
 };
+
+/** 目录白名单条目的统一安全校验；控制字符会破坏 Compose 文本渲染，必须一并拒绝。 */
+function isSafeAllowedHostPath(raw: unknown): raw is string {
+  return typeof raw === 'string'
+    && raw.length <= 500
+    && !CONTROL_CHARS_RE.test(raw)
+    && isAbsoluteHostPath(raw)
+    && !hasTraversal(raw)
+    && !isDangerousHostPath(raw);
+}
 
 function ensureDir(): void {
   fs.mkdirSync(config.dataDir, { recursive: true });
@@ -75,15 +91,24 @@ export function maskProxyUrl(raw: string): string {
 
 export function getSettings(): Settings {
   const stored = readJson<Partial<Settings>>(SETTINGS_FILE, {});
+  const mirror = stored.mirror && MIRROR_IDS.has(stored.mirror) ? stored.mirror : defaultSettings.mirror;
+  const ai = { ...defaultSettings.ai, ...(stored.ai ?? {}) };
   return {
     ...defaultSettings,
     ...stored,
-    dataRoot: stored.dataRoot && isAbsoluteHostPath(stored.dataRoot) && !isDangerousHostPath(stored.dataRoot)
+    mirror,
+    customMirror: mirror === 'custom' && typeof stored.customMirror === 'string' && CUSTOM_MIRROR_RE.test(stored.customMirror.trim())
+      ? stored.customMirror.trim()
+      : '',
+    dataRoot: stored.dataRoot && isSafeAllowedHostPath(stored.dataRoot)
       ? normalizeHostPath(stored.dataRoot)
       : defaultSettings.dataRoot,
-    allowedHostPaths: Array.isArray(stored.allowedHostPaths) ? stored.allowedHostPaths : [],
+    // 读取时兜底过滤：旧版本或手工篡改的 settings.json 即使含危险目录也不会生效。
+    allowedHostPaths: Array.isArray(stored.allowedHostPaths)
+      ? [...new Set(stored.allowedHostPaths.filter(isSafeAllowedHostPath).map(normalizeHostPath))]
+      : [],
     proxyUrl: normalizeProxyUrl(stored.proxyUrl) ?? '',
-    ai: { ...defaultSettings.ai, ...(stored.ai ?? {}) },
+    ai: { ...ai, baseUrl: ai.baseUrl && AI_BASE_URL_RE.test(ai.baseUrl.trim()) ? ai.baseUrl.trim() : '' },
   };
 }
 
@@ -123,6 +148,52 @@ export function updateSettings(patch: SettingsPatch): Settings {
   };
   writeAtomic(SETTINGS_FILE, next);
   return next;
+}
+
+/**
+ * 设置项统一校验：PATCH /settings 与 POST /import 共用同一套规则，
+ * 防止配置导入绕过危险目录、加速器枚举与 AI 地址协议校验。
+ */
+export function validateSettingsPatch(patch: SettingsPatch, current: Settings = getSettings()): SettingsPatch {
+  const mirror = patch.mirror ?? current.mirror;
+  if (!MIRROR_IDS.has(mirror)) throw new AppError('镜像加速器选项无效', 400, 'INVALID_MIRROR');
+  const customMirror = (patch.customMirror ?? current.customMirror).trim();
+  if (mirror === 'custom' && !CUSTOM_MIRROR_RE.test(customMirror)) {
+    throw new AppError('自定义加速器只能填写域名或 IP:端口', 400, 'INVALID_MIRROR');
+  }
+  const proxyUrl = patch.proxyUrl === undefined ? current.proxyUrl : normalizeProxyUrl(patch.proxyUrl);
+  if (proxyUrl === null) throw new AppError('代理地址无效：需为 http(s)://host:port（可含账号密码）', 400, 'INVALID_PROXY_URL');
+  const ai = { ...current.ai, ...(patch.ai ?? {}) };
+  if (ai.baseUrl && !AI_BASE_URL_RE.test(ai.baseUrl.trim())) {
+    throw new AppError('AI 接口地址必须是 http(s) URL', 400, 'INVALID_AI_URL');
+  }
+  let dataRoot = current.dataRoot;
+  if (patch.dataRoot !== undefined) {
+    if (!isSafeAllowedHostPath(patch.dataRoot)) {
+      throw new AppError('默认数据目录不能是系统根目录或包含 ..', 400, 'DANGEROUS_DATA_ROOT');
+    }
+    dataRoot = normalizeHostPath(patch.dataRoot);
+  }
+  const requestedRoots = patch.allowedHostPaths === undefined ? current.allowedHostPaths : patch.allowedHostPaths;
+  if (requestedRoots.length > 30) throw new AppError('允许目录最多 30 个', 400, 'INVALID_ALLOWED_PATH');
+  const extraRoots = new Set<string>();
+  for (const raw of requestedRoots) {
+    if (!isSafeAllowedHostPath(raw)) {
+      throw new AppError(`路径 ${String(raw)} 不能作为允许目录`, 400, 'INVALID_ALLOWED_PATH');
+    }
+    extraRoots.add(normalizeHostPath(raw));
+  }
+  if (![...config.allowedHostPaths, ...extraRoots].some((root) => isPathInside(dataRoot, root))) {
+    extraRoots.add(dataRoot);
+  }
+  return {
+    mirror,
+    customMirror: mirror === 'custom' ? customMirror : '',
+    ...(patch.dataRoot !== undefined ? { dataRoot } : {}),
+    allowedHostPaths: [...extraRoots],
+    proxyUrl,
+    ai: { ...ai, baseUrl: ai.baseUrl.trim() },
+  };
 }
 
 export function saveAppSecret(appId: string, secret: string): void {
@@ -233,24 +304,30 @@ export function exportData(): { version: string; settings: PublicSettings; custo
 }
 
 export function importData(payload: unknown): { apps: number; skipped: number } {
-  if (!payload || typeof payload !== 'object') throw new Error('导入内容格式不正确');
-  const input = payload as { settings?: Partial<PublicSettings>; customApps?: unknown };
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new Error('导入内容格式不正确');
+  const input = payload as { settings?: Partial<PublicSettings> & { proxyUrl?: unknown }; customApps?: unknown };
   const patch: SettingsPatch = {};
   if (input.settings?.mirror) patch.mirror = input.settings.mirror;
   if (typeof input.settings?.customMirror === 'string') patch.customMirror = input.settings.customMirror;
   // 代理凭据不会出现在导出文件里（PublicSettings 只有展示值），因此导入时只接受显式 url。
   if (input.settings && 'proxyUrl' in input.settings) {
-    const normalized = normalizeProxyUrl((input.settings as Record<string, unknown>).proxyUrl);
+    const normalized = normalizeProxyUrl(input.settings.proxyUrl);
     if (normalized !== null) patch.proxyUrl = normalized;
   }
-  if (input.settings?.dataRoot && isAbsoluteHostPath(input.settings.dataRoot) && !isDangerousHostPath(input.settings.dataRoot)) {
+  if (input.settings?.dataRoot) {
+    if (!isSafeAllowedHostPath(input.settings.dataRoot)) {
+      throw new AppError('默认数据目录不能是系统根目录或包含 ..', 400, 'DANGEROUS_DATA_ROOT');
+    }
     patch.dataRoot = normalizeHostPath(input.settings.dataRoot);
-    patch.allowedHostPaths = [...new Set([...(input.settings.allowedHostPaths ?? []), patch.dataRoot].map(normalizeHostPath))];
+  }
+  if (input.settings?.allowedHostPaths !== undefined) {
+    if (!Array.isArray(input.settings.allowedHostPaths)) throw new AppError('允许目录格式不正确', 400, 'INVALID_ALLOWED_PATH');
+    patch.allowedHostPaths = [...input.settings.allowedHostPaths, ...(patch.dataRoot ? [patch.dataRoot] : [])];
   }
   if (input.settings?.ai?.baseUrl && input.settings?.ai?.model) {
     patch.ai = { baseUrl: input.settings.ai.baseUrl, model: input.settings.ai.model };
   }
-  updateSettings(patch);
+  updateSettings(validateSettingsPatch(patch));
   let count = 0;
   const skipped = Array.isArray(input.customApps) ? input.customApps.length : 0;
   // 自定义模板必须在目标主机重新完成真实运行验证；配置导入不能绕过入库门槛。
